@@ -125,7 +125,7 @@ class TestItNeverClearsSomeoneElses:
             attempted.append((method, path))
             if path == "/user":
                 raise RuntimeError("502 from /user only")
-            if path.endswith("/reviews") and method == "GET":
+            if path.partition("?")[0].endswith("/reviews") and method == "GET":
                 return json.dumps([_review(1, ME, "CHANGES_REQUESTED")])
             return "{}"
 
@@ -161,15 +161,22 @@ class TestWhenItDoesNotFire:
     def test_a_failed_dismissal_is_swallowed(self, prr, monkeypatch):
         """The review is already posted by the time this runs, so the worst case
         is the status quo — a stale block — never a lost review."""
+        puts = []
+
         def fake_gh(path, method="GET", body=None, **kw):
+            if method == "PUT":
+                puts.append(path)
             if path == "/user":
                 return json.dumps({"login": ME})
-            if path.endswith("/reviews") and method == "GET":
+            if path.partition("?")[0].endswith("/reviews") and method == "GET":
                 return json.dumps([_review(1, ME, "CHANGES_REQUESTED")])
             raise RuntimeError("403 forbidden")
         monkeypatch.setattr(prr, "gh", fake_gh)
         prr._me.cache_clear()
         assert prr._dismiss_stale_block("slack-app", 344, "COMMENT", "newsha1", False) == []
+        # The PUT must actually have been TRIED: a fake whose list GET
+        # fails also returns [], and then this test proves nothing.
+        assert puts and puts[0].endswith("/reviews/1/dismissals")
 
 
 class TestItWillNotClearABlockItCannotJustify:
@@ -312,7 +319,7 @@ class TestItWithdrawsItsOwnNowStaleApproval:
             attempted.append((method, path))
             if path == "/user":
                 raise RuntimeError("502 from /user only")
-            if path.endswith("/reviews") and method == "GET":
+            if path.partition("?")[0].endswith("/reviews") and method == "GET":
                 return json.dumps([_review(7, ME, "APPROVED", "oldsha0")])
             return "{}"
 
@@ -323,15 +330,22 @@ class TestItWithdrawsItsOwnNowStaleApproval:
 
     def test_a_failed_withdrawal_is_swallowed(self, prr, monkeypatch):
         """The review is already posted; the worst case is the status quo."""
+        puts = []
+
         def fake_gh(path, method="GET", body=None, **kw):
+            if method == "PUT":
+                puts.append(path)
             if path == "/user":
                 return json.dumps({"login": ME})
-            if path.endswith("/reviews") and method == "GET":
+            if path.partition("?")[0].endswith("/reviews") and method == "GET":
                 return json.dumps([_review(7, ME, "APPROVED", "oldsha0")])
             raise RuntimeError("403 forbidden")
         monkeypatch.setattr(prr, "gh", fake_gh)
         prr._me.cache_clear()
         assert prr._withdraw_stale_approval("slack-app", 363, "newsha1") == []
+        # The PUT must actually have been TRIED: a fake whose list GET
+        # fails also returns [], and then this test proves nothing.
+        assert puts and puts[0].endswith("/reviews/7/dismissals")
 
     def test_the_message_says_what_it_claims_and_what_it_does_not(self, prr, gh_spy):
         """A statement about staleness, and about NOTHING else.
