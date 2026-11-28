@@ -574,7 +574,11 @@ class TestTruncationOnlyMattersWhereTheBlockIs:
 
         def gh(path, method="GET", body=None, accept=""):
             calls.append((method, path))
-            return json.dumps(reviews)
+            # Pages, as GitHub serves them — a fake that returns everything to
+            # every request is the shape that hid the one-page bug.
+            q = dict(kv.split("=") for kv in path.partition("?")[2].split("&") if kv)
+            size, page = int(q.get("per_page", 30)), int(q.get("page", 1))
+            return json.dumps(reviews[(page - 1) * size:page * size])
         monkeypatch.setattr(prr, "gh", gh)
         monkeypatch.setattr(prr, "_me", lambda: "review-bot")
         return calls
