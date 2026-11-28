@@ -3212,6 +3212,15 @@ def _dismiss_stale_block(repo, pr, event, head_sha, truncated, unread=(),
     except Exception as e:  # noqa: BLE001
         print(f"[pr-review] could not read reviews to dismiss: {type(e).__name__}")
         return []
+    # PAST THE FUSE, THE NEWEST ARE MISSING — and a newer review of ours may
+    # have re-raised the very block the list still shows. Clearing wrongly
+    # unblocks a merge; leaving a stale block costs a human one click. So the
+    # same refusal `_already_reviewed` makes. (`_withdraw_stale_approval` does
+    # not refuse: withdrawing wrongly costs only a re-request.)
+    if getattr(reviews, "truncated", False):
+        print("[pr-review] not dismissing: the review list stopped at the page "
+              "fuse, so our newest reviews are missing")
+        return []
 
     for r in reviews:
         if (r.get("user") or {}).get("login") != me:

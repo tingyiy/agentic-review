@@ -1183,3 +1183,12 @@ class TestALongPRIsReadToTheEnd:
         calls, state = gh_spy
         state["reviews"] = self._filler(100) + [_review(101, ME, "CHANGES_REQUESTED")]
         assert prr._dismiss_stale_block("slack-app", 698, "COMMENT", "newsha1", False) == [101]
+
+    def test_a_list_cut_at_the_fuse_dismisses_nothing(self, prr, gh_spy, monkeypatch):
+        """Past the fuse the NEWEST reviews are missing — one of which may have
+        re-raised the block the list still shows. Clearing it would unblock a
+        merge on a review we never read."""
+        calls, state = gh_spy
+        monkeypatch.setattr(prr, "MAX_PAGES", 1)
+        state["reviews"] = [_review(1, ME, "CHANGES_REQUESTED")] + self._filler(150)
+        assert prr._dismiss_stale_block("slack-app", 698, "COMMENT", "newsha1", False) == []
