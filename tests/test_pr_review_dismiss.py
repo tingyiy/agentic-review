@@ -42,8 +42,14 @@ def gh_spy(prr, monkeypatch):
         calls.append((method, path, body))
         if path == "/user":
             return json.dumps({"login": ME})
-        if path.endswith("/reviews") and method == "GET":
-            return json.dumps(state["reviews"])
+        base, _, query = path.partition("?")
+        if base.endswith("/reviews") and method == "GET":
+            # Served the way GitHub serves it: pages, oldest first, and only
+            # what was asked for. A fake that returned everything to a bare GET
+            # is how the one-page bug passed this suite.
+            q = dict(kv.split("=") for kv in query.split("&") if kv)
+            size, page = int(q.get("per_page", 30)), int(q.get("page", 1))
+            return json.dumps(state["reviews"][(page - 1) * size:page * size])
         return "{}"
 
     monkeypatch.setattr(prr, "gh", fake_gh)
@@ -1148,3 +1154,32 @@ class TestAHighAboutAnUnreadFileCannotBlock:
              "title": "t", "detail": "d"},
         ], ["data/image-dims.json"])
         assert event != "REQUEST_CHANGES"
+
+
+class TestALongPRIsReadToTheEnd:
+    """browser-extension#698, 2026-11-28: our stale block was review 31 of 40.
+    One unpaged GET returns GitHub's first 30, so every later clean review
+    looked, saw no block, and cleared nothing — and said nothing, because there
+    is nothing to log about a review the loop never received."""
+
+    @staticmethod
+    def _filler(n):
+        return [_review(1000 + i, "someone-else", "COMMENTED") for i in range(n)]
+
+    def test_a_block_past_the_first_page_is_dismissed(self, prr, gh_spy):
+        calls, state = gh_spy
+        state["reviews"] = self._filler(30) + [_review(31, ME, "CHANGES_REQUESTED")] \
+            + self._filler(9)
+        assert prr._dismiss_stale_block("slack-app", 698, "COMMENT", "newsha1", False) == [31]
+
+    def test_an_approval_past_the_first_page_is_withdrawn(self, prr, gh_spy):
+        calls, state = gh_spy
+        state["reviews"] = self._filler(30) + [_review(31, ME, "APPROVED")]
+        assert prr._withdraw_stale_approval("slack-app", 698, "newsha1") == [31]
+
+    def test_past_a_full_hundred_too(self, prr, gh_spy):
+        """`per_page=100` is a ceiling, not pagination — the block at 101 is
+        the same bug one page later."""
+        calls, state = gh_spy
+        state["reviews"] = self._filler(100) + [_review(101, ME, "CHANGES_REQUESTED")]
+        assert prr._dismiss_stale_block("slack-app", 698, "COMMENT", "newsha1", False) == [101]

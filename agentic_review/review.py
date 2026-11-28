@@ -3123,7 +3123,9 @@ def _withdraw_stale_approval(repo, pr, head_sha):
     if not me:
         return []
     try:
-        reviews = json.loads(gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews"))
+        # PAGED — see `_dismiss_stale_block`: an approval past review 30 was
+        # invisible to this loop and stood beside the findings that outdated it.
+        reviews = _paged(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews")
     except Exception as e:  # noqa: BLE001
         print(f"[pr-review] could not read reviews to unapprove: {type(e).__name__}")
         return []
@@ -3197,7 +3199,13 @@ def _dismiss_stale_block(repo, pr, event, head_sha, truncated, unread=(),
     if not me:
         return []
     try:
-        reviews = json.loads(gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews"))
+        # PAGED, NOT ONE GET. GitHub serves 30 reviews per page, OLDEST first,
+        # so on a long PR the block this exists to clear is past the first page
+        # and the loop below never sees it — silently: nothing to log about a
+        # review it does not know exists. browser-extension#698, 2026-11-28:
+        # the block was review 31 of 40, nine clean re-reviews across four
+        # heads each cleared nothing, and a human dismissed it by hand.
+        reviews = _paged(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews")
     except Exception as e:  # noqa: BLE001
         print(f"[pr-review] could not read reviews to dismiss: {type(e).__name__}")
         return []
