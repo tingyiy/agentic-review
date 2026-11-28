@@ -32,8 +32,12 @@ def _wire(monkeypatch, *, comment_by=AUTHOR, comment_body="not taking this",
             return "{}"
         if "/issues/comments/" in path:
             return json.dumps({"user": {"login": comment_by}, "body": comment_body})
-        if path.endswith("/reviews?per_page=100"):
-            return json.dumps(reviews)
+        base, _, query = path.partition("?")
+        if base.endswith("/reviews"):
+            # Pages, oldest first, as GitHub serves them.
+            q = dict(kv.split("=") for kv in query.split("&") if kv)
+            size, page = int(q.get("per_page", 30)), int(q.get("page", 1))
+            return json.dumps(reviews[(page - 1) * size:page * size])
         if "/pulls/" in path:
             return json.dumps({"user": {"login": AUTHOR}, "draft": draft,
                                "state": state, "head": {"sha": HEAD},
@@ -233,3 +237,16 @@ class TestTheEntryPoint:
         monkeypatch.setattr(objection.sys, "argv", ["x", "infra", "161", "1"])
         objection.main()
         assert "[objection] infra#161" in capsys.readouterr().out
+
+
+class TestALongPRIsReadToTheEnd:
+    def test_our_review_past_the_first_hundred_is_found(self, monkeypatch):
+        """`per_page=100` without paging: on a PR with 101 reviews our latest
+        is on page 2, and the objection was answered "no review of ours"."""
+        others = [{"user": {"login": "someone"}, "state": "COMMENTED",
+                   "commit_id": HEAD, "body": "x"} for _ in range(100)]
+        ours = {"user": {"login": ME}, "state": "COMMENTED",
+                "commit_id": HEAD, "body": "🔵 finding one"}
+        calls = _wire(monkeypatch, reviews=others + [ours])
+        out = objection.classify_and_request("app", 1, 9)
+        assert "re-review requested" in out

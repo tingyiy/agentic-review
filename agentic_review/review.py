@@ -882,7 +882,7 @@ class _Paged(list):
     truncated = False
 
 
-def _paged(path, page_cap=None):
+def _paged(path, page_cap=None, get=None):
     """Every item of a list endpoint, oldest first. Raises what `gh` raises.
 
     `per_page=100` IS A CEILING, NOT PAGINATION — the mistake this file has
@@ -894,10 +894,13 @@ def _paged(path, page_cap=None):
     # Resolved here, not in the signature: a default bound at import time
     # cannot be changed, and the fuse is the one thing a test has to move.
     page_cap = MAX_PAGES if page_cap is None else page_cap
+    # `get` lets a module that imports `gh` by name (objection.py) page through
+    # ITS binding — the one its tests stub — rather than this module's.
+    get = gh if get is None else get
     sep = "&" if "?" in path else "?"
     out = _Paged()
     for page in range(1, page_cap + 1):
-        items = json.loads(gh(f"{path}{sep}per_page=100&page={page}"))
+        items = json.loads(get(f"{path}{sep}per_page=100&page={page}"))
         if not isinstance(items, list):
             break
         out.extend(items)

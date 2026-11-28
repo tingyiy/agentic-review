@@ -27,7 +27,7 @@ import sys
 
 from . import llm, notify
 from .errors import ReviewError
-from .review import ORG, _me, _release_review_request, gh
+from .review import ORG, _me, _paged, _release_review_request, gh
 
 PROMPT = """A pull-request author has replied under an automated code review.
 Decide whether the reply OBJECTS to the review: it disputes, rejects, or asks
@@ -128,7 +128,10 @@ def classify_and_request(repo, pr, comment_id):
         return f"comment by {who}, not the author ({author}) — nothing to do"
     if meta.get("draft") or meta.get("state") != "open":
         return "PR is not open for review — nothing to do"
-    reviews = json.loads(gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews?per_page=100"))
+    # PAGED: `per_page=100` is a ceiling, and the list is OLDEST first — past
+    # 100 reviews the latest of ours is on page 2, so the objection was judged
+    # against a stale review or "no review of ours" at all.
+    reviews = _paged(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews", get=gh)
     last = _latest_review_by(reviews, me)
     if not last:
         return "no review of ours to object to — nothing to do"
