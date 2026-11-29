@@ -42,8 +42,14 @@ def gh_spy(prr, monkeypatch):
         calls.append((method, path, body))
         if path == "/user":
             return json.dumps({"login": ME})
-        if path.endswith("/reviews") and method == "GET":
-            return json.dumps(state["reviews"])
+        base, _, query = path.partition("?")
+        if base.endswith("/reviews") and method == "GET":
+            # Served the way GitHub serves it: pages, oldest first, and only
+            # what was asked for. A fake that returned everything to a bare GET
+            # is how the one-page bug passed this suite.
+            q = dict(kv.split("=") for kv in query.split("&") if kv)
+            size, page = int(q.get("per_page", 30)), int(q.get("page", 1))
+            return json.dumps(state["reviews"][(page - 1) * size:page * size])
         return "{}"
 
     monkeypatch.setattr(prr, "gh", fake_gh)
@@ -119,7 +125,7 @@ class TestItNeverClearsSomeoneElses:
             attempted.append((method, path))
             if path == "/user":
                 raise RuntimeError("502 from /user only")
-            if path.endswith("/reviews") and method == "GET":
+            if path.partition("?")[0].endswith("/reviews") and method == "GET":
                 return json.dumps([_review(1, ME, "CHANGES_REQUESTED")])
             return "{}"
 
@@ -155,15 +161,22 @@ class TestWhenItDoesNotFire:
     def test_a_failed_dismissal_is_swallowed(self, prr, monkeypatch):
         """The review is already posted by the time this runs, so the worst case
         is the status quo — a stale block — never a lost review."""
+        puts = []
+
         def fake_gh(path, method="GET", body=None, **kw):
+            if method == "PUT":
+                puts.append(path)
             if path == "/user":
                 return json.dumps({"login": ME})
-            if path.endswith("/reviews") and method == "GET":
+            if path.partition("?")[0].endswith("/reviews") and method == "GET":
                 return json.dumps([_review(1, ME, "CHANGES_REQUESTED")])
             raise RuntimeError("403 forbidden")
         monkeypatch.setattr(prr, "gh", fake_gh)
         prr._me.cache_clear()
         assert prr._dismiss_stale_block("slack-app", 344, "COMMENT", "newsha1", False) == []
+        # The PUT must actually have been TRIED: a fake whose list GET
+        # fails also returns [], and then this test proves nothing.
+        assert puts and puts[0].endswith("/reviews/1/dismissals")
 
 
 class TestItWillNotClearABlockItCannotJustify:
@@ -306,7 +319,7 @@ class TestItWithdrawsItsOwnNowStaleApproval:
             attempted.append((method, path))
             if path == "/user":
                 raise RuntimeError("502 from /user only")
-            if path.endswith("/reviews") and method == "GET":
+            if path.partition("?")[0].endswith("/reviews") and method == "GET":
                 return json.dumps([_review(7, ME, "APPROVED", "oldsha0")])
             return "{}"
 
@@ -317,15 +330,22 @@ class TestItWithdrawsItsOwnNowStaleApproval:
 
     def test_a_failed_withdrawal_is_swallowed(self, prr, monkeypatch):
         """The review is already posted; the worst case is the status quo."""
+        puts = []
+
         def fake_gh(path, method="GET", body=None, **kw):
+            if method == "PUT":
+                puts.append(path)
             if path == "/user":
                 return json.dumps({"login": ME})
-            if path.endswith("/reviews") and method == "GET":
+            if path.partition("?")[0].endswith("/reviews") and method == "GET":
                 return json.dumps([_review(7, ME, "APPROVED", "oldsha0")])
             raise RuntimeError("403 forbidden")
         monkeypatch.setattr(prr, "gh", fake_gh)
         prr._me.cache_clear()
         assert prr._withdraw_stale_approval("slack-app", 363, "newsha1") == []
+        # The PUT must actually have been TRIED: a fake whose list GET
+        # fails also returns [], and then this test proves nothing.
+        assert puts and puts[0].endswith("/reviews/7/dismissals")
 
     def test_the_message_says_what_it_claims_and_what_it_does_not(self, prr, gh_spy):
         """A statement about staleness, and about NOTHING else.
@@ -554,7 +574,11 @@ class TestTruncationOnlyMattersWhereTheBlockIs:
 
         def gh(path, method="GET", body=None, accept=""):
             calls.append((method, path))
-            return json.dumps(reviews)
+            # Pages, as GitHub serves them — a fake that returns everything to
+            # every request is the shape that hid the one-page bug.
+            q = dict(kv.split("=") for kv in path.partition("?")[2].split("&") if kv)
+            size, page = int(q.get("per_page", 30)), int(q.get("page", 1))
+            return json.dumps(reviews[(page - 1) * size:page * size])
         monkeypatch.setattr(prr, "gh", gh)
         monkeypatch.setattr(prr, "_me", lambda: "review-bot")
         return calls
@@ -1148,3 +1172,41 @@ class TestAHighAboutAnUnreadFileCannotBlock:
              "title": "t", "detail": "d"},
         ], ["data/image-dims.json"])
         assert event != "REQUEST_CHANGES"
+
+
+class TestALongPRIsReadToTheEnd:
+    """browser-extension#698, 2026-11-28: our stale block was review 31 of 40.
+    One unpaged GET returns GitHub's first 30, so every later clean review
+    looked, saw no block, and cleared nothing — and said nothing, because there
+    is nothing to log about a review the loop never received."""
+
+    @staticmethod
+    def _filler(n):
+        return [_review(1000 + i, "someone-else", "COMMENTED") for i in range(n)]
+
+    def test_a_block_past_the_first_page_is_dismissed(self, prr, gh_spy):
+        calls, state = gh_spy
+        state["reviews"] = self._filler(30) + [_review(31, ME, "CHANGES_REQUESTED")] \
+            + self._filler(9)
+        assert prr._dismiss_stale_block("slack-app", 698, "COMMENT", "newsha1", False) == [31]
+
+    def test_an_approval_past_the_first_page_is_withdrawn(self, prr, gh_spy):
+        calls, state = gh_spy
+        state["reviews"] = self._filler(30) + [_review(31, ME, "APPROVED")]
+        assert prr._withdraw_stale_approval("slack-app", 698, "newsha1") == [31]
+
+    def test_past_a_full_hundred_too(self, prr, gh_spy):
+        """`per_page=100` is a ceiling, not pagination — the block at 101 is
+        the same bug one page later."""
+        calls, state = gh_spy
+        state["reviews"] = self._filler(100) + [_review(101, ME, "CHANGES_REQUESTED")]
+        assert prr._dismiss_stale_block("slack-app", 698, "COMMENT", "newsha1", False) == [101]
+
+    def test_a_list_cut_at_the_fuse_dismisses_nothing(self, prr, gh_spy, monkeypatch):
+        """Past the fuse the NEWEST reviews are missing — one of which may have
+        re-raised the block the list still shows. Clearing it would unblock a
+        merge on a review we never read."""
+        calls, state = gh_spy
+        monkeypatch.setattr(prr, "MAX_PAGES", 1)
+        state["reviews"] = [_review(1, ME, "CHANGES_REQUESTED")] + self._filler(150)
+        assert prr._dismiss_stale_block("slack-app", 698, "COMMENT", "newsha1", False) == []

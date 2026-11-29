@@ -882,7 +882,7 @@ class _Paged(list):
     truncated = False
 
 
-def _paged(path, page_cap=None):
+def _paged(path, page_cap=None, get=None):
     """Every item of a list endpoint, oldest first. Raises what `gh` raises.
 
     `per_page=100` IS A CEILING, NOT PAGINATION — the mistake this file has
@@ -894,10 +894,13 @@ def _paged(path, page_cap=None):
     # Resolved here, not in the signature: a default bound at import time
     # cannot be changed, and the fuse is the one thing a test has to move.
     page_cap = MAX_PAGES if page_cap is None else page_cap
+    # `get` lets a module that imports `gh` by name (objection.py) page through
+    # ITS binding — the one its tests stub — rather than this module's.
+    get = gh if get is None else get
     sep = "&" if "?" in path else "?"
     out = _Paged()
     for page in range(1, page_cap + 1):
-        items = json.loads(gh(f"{path}{sep}per_page=100&page={page}"))
+        items = json.loads(get(f"{path}{sep}per_page=100&page={page}"))
         if not isinstance(items, list):
             break
         out.extend(items)
@@ -3123,7 +3126,9 @@ def _withdraw_stale_approval(repo, pr, head_sha):
     if not me:
         return []
     try:
-        reviews = json.loads(gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews"))
+        # PAGED — see `_dismiss_stale_block`: an approval past review 30 was
+        # invisible to this loop and stood beside the findings that outdated it.
+        reviews = _paged(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews")
     except Exception as e:  # noqa: BLE001
         print(f"[pr-review] could not read reviews to unapprove: {type(e).__name__}")
         return []
@@ -3197,9 +3202,24 @@ def _dismiss_stale_block(repo, pr, event, head_sha, truncated, unread=(),
     if not me:
         return []
     try:
-        reviews = json.loads(gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews"))
+        # PAGED, NOT ONE GET. GitHub serves 30 reviews per page, OLDEST first,
+        # so on a long PR the block this exists to clear is past the first page
+        # and the loop below never sees it — silently: nothing to log about a
+        # review it does not know exists. browser-extension#698, 2026-11-28:
+        # the block was review 31 of 40, nine clean re-reviews across four
+        # heads each cleared nothing, and a human dismissed it by hand.
+        reviews = _paged(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews")
     except Exception as e:  # noqa: BLE001
         print(f"[pr-review] could not read reviews to dismiss: {type(e).__name__}")
+        return []
+    # PAST THE FUSE, THE NEWEST ARE MISSING — and a newer review of ours may
+    # have re-raised the very block the list still shows. Clearing wrongly
+    # unblocks a merge; leaving a stale block costs a human one click. So the
+    # same refusal `_already_reviewed` makes. (`_withdraw_stale_approval` does
+    # not refuse: withdrawing wrongly costs only a re-request.)
+    if getattr(reviews, "truncated", False):
+        print("[pr-review] not dismissing: the review list stopped at the page "
+              "fuse, so our newest reviews are missing")
         return []
 
     for r in reviews:
