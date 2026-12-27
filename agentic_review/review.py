@@ -59,10 +59,11 @@ from . import context as ctx
 from . import env
 from . import github
 from . import llm
+from . import secret_scan
 from . import status
 from . import tracker
 from .config import (AGENT_TIMEOUT, MAX_DIFF, MAX_FILE_DIFF, MAX_FINDINGS,
-                     MAX_PASSES, ORG, PASS_DEADLINE)
+                     MAX_PASSES, ORG, PASS_DEADLINE, SECRET_SCAN)
 from .errors import AgentFailed, PRClosed, ReviewError, Superseded
 
 
@@ -338,6 +339,21 @@ def _fetch_head(into, sha, env, attempts=2):
                     f"{reason}: {last[:220]}")
 
 
+def _git_env():
+    """The environment for a git fetch as the bot. See `checkout` for why the
+    token travels here and never in a URL."""
+    token = github.token()
+    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return {
+        **os.environ,
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}",
+        # A prompt would hang until the timeout; fail fast instead.
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
 def checkout(repo, sha, into):
     """The PR's head, shallow. The agent needs the code AS PROPOSED — reviewing
     against main would have it 'find' the very changes under review.
@@ -355,16 +371,7 @@ def checkout(repo, sha, into):
     dropped afterwards regardless, so nothing about the fetch survives into the
     directory the agent sees.
     """
-    token = github.token()
-    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    env = {
-        **os.environ,
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
-        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}",
-        # A prompt would hang until the timeout; fail fast instead.
-        "GIT_TERMINAL_PROMPT": "0",
-    }
+    env = _git_env()
     url = f"https://github.com/{ORG}/{repo}.git"
     subprocess.run(["git", "init", "-q", into], check=True, timeout=60)
     subprocess.run(["git", "-C", into, "remote", "add", "origin", url], check=True, timeout=60)
@@ -4083,6 +4090,125 @@ def _fetch_or_unchanged(key):
     return t
 
 
+SECRETS_CLEARED = ("The secret scan no longer finds a secret in this pull "
+                   "request's commits.")
+
+
+def _secret_findings(repo, pr, meta):
+    """`(findings, note)` for secrets added by any commit (see `secret_scan`).
+
+    Findings are None when nothing was scanned, which is not the same as clean.
+    The note is for the posted review: a scan that was tried and fell short must
+    not read as one that passed.
+    """
+    if not secret_scan.enabled():
+        print("  secret scan: off (gitleaks is not installed, or disabled)")
+        return None, ""
+    note = ""
+    try:
+        shas = [c["sha"] for c in _paged(f"/repos/{ORG}/{repo}/pulls/{pr}/commits")]
+        # GitHub lists at most 250 commits of a pull request.
+        if len(shas) < (meta.get("commits") or 0):
+            note = (f"Only {len(shas)} of {meta['commits']} commits were scanned "
+                    "for secrets: GitHub lists no more.")
+            print(f"  secret scan: {note}", flush=True)
+        try:
+            config = gh(f"/repos/{ORG}/{repo}/contents/.gitleaks.toml"
+                        f"?ref={meta['base']['sha']}",
+                        accept="application/vnd.github.raw+json")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            config = secret_scan.shared_config()
+        with secret_scan.fetch(f"https://github.com/{ORG}/{repo}.git",
+                               meta["head"]["sha"],
+                               max(len(shas), meta.get("commits") or 0) + 1,
+                               _git_env()) as git_dir:
+            found = secret_scan.scan(git_dir, shas, config)
+    except Exception as e:  # noqa: BLE001 — optional unless the operator says not
+        if SECRET_SCAN == "required":
+            if isinstance(e, ReviewError):
+                raise
+            raise ReviewError(f"secret scan: {type(e).__name__}: {e}") from e
+        print(f"  secret scan did not run: {type(e).__name__}: {e}", flush=True)
+        return None, ("The commits were NOT scanned for secrets: the scan failed "
+                      f"({type(e).__name__}).")
+    print(f"  secret scan: {len(shas)} commit(s), {len(found)} finding(s)", flush=True)
+    return found, note
+
+
+def _secret_blocks_to_clear(revs, scanned):
+    """Our own live secret blocks, which a clean scan has just answered.
+
+    `_dismiss_stale_block` leaves them while the head is where it was, because a
+    model that changes its mind is not a fix. This is not a model: the same
+    commit scans clean when the value has been allowed on the base.
+
+    RAISES when nothing was scanned, whether the scan failed or gitleaks is no
+    longer installed. Going on could end in an approval, which clears the block
+    on GitHub's side with nobody having looked for the secret. The message names
+    the ways out, so this is a stop and not a trap.
+    """
+    me = _me()
+    blocks = [r["id"] for r in revs
+              if me and (r.get("user") or {}).get("login") == me
+              and r.get("state") == "CHANGES_REQUESTED"
+              and f"**{secret_scan.TITLE}**" in (r.get("body") or "")]
+    if blocks and not scanned and SECRET_SCAN != "0":
+        raise ReviewError(
+            "a secret was reported on this PR and its commits could not be scanned "
+            "again, so the block stays. Install or fix gitleaks and re-run, dismiss "
+            "that review by hand, or turn the scan off with REVIEW_SECRET_SCAN=0")
+    return blocks
+
+
+def _dismiss_secret_blocks(repo, pr, blocks):
+    """AFTER the new review is posted, for the reason `post_review` gives: a run
+    that dies in between must leave the block standing."""
+    for rid in blocks:
+        if os.environ.get("DRY"):
+            print(f"  DRY: would dismiss our own secret block ({rid})")
+            continue
+        try:
+            gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews/{rid}/dismissals",
+               method="PUT", body={"message": SECRETS_CLEARED, "event": "DISMISS"})
+            print(f"  dismissed our own secret block ({rid})")
+        except Exception as e:  # noqa: BLE001 — best effort: the block just stays
+            print(f"[pr-review] could not dismiss review {rid}: "
+                  f"{type(e).__name__}")
+
+
+def _last_review_was_a_secret_block(revs):
+    me = _me()
+    mine = [r for r in revs if (r.get("user") or {}).get("login") == me] if me else []
+    return bool(mine) and f"**{secret_scan.TITLE}**" in (mine[-1].get("body") or "")
+
+
+def _block_on_secrets(repo, pr, meta, leaks, revs, scan_note=""):
+    """Post the secrets and stop: the diff must not reach a model.
+
+    NO DIFF FINGERPRINT in the body. Rewriting the branch to drop a key that was
+    added and later deleted leaves the final diff identical, and the
+    diff-unchanged skip would then never look again.
+    """
+    head = meta["head"]["sha"]
+    me = _me()
+    mine = [r for r in revs if (r.get("user") or {}).get("login") == me] if me else []
+    if mine and _last_review_was_a_secret_block(revs) and _reviewed_this_head(mine[-1], head):
+        print("secrets already reported at this commit")
+        return
+    body = (render(leaks, False, 0, head_sha=head, repo=repo)
+            + "\n\n_The rest of this change was not reviewed: it contains a "
+            "secret, so it was not sent to the model._" + scan_note)
+    if os.environ.get("DRY"):
+        print(f"--- would post REQUEST_CHANGES ---\n{body}")
+        return
+    event = post_review(repo, pr, "REQUEST_CHANGES", body, head_sha=head)
+    _write_step_summary(repo, pr, event, body)
+    status.done(repo, head, event, f"{len(leaks)} secret(s) committed")
+    print(f"{event}: {len(leaks)} secret(s) committed; the model was not asked")
+
+
 def _metadata_findings_now(title, commits, body):
     return {f["title"].split(" (")[0] for f in
             checks.ticket_in_title(title)
@@ -4233,12 +4359,25 @@ def main():
     # ONE fetch, two readers: the nothing-new guard and the since-list ask the
     # same endpoint the same question minutes apart.
     revs = _reviews(repo, pr)
-    nothing_new = _already_reviewed(repo, pr, meta["head"]["sha"], fingerprinted,
-                                    title=meta.get("title") or "",
-                                    commits=commit_messages(repo, pr),
-                                    body=meta.get("body") or "", revs=revs)
+    # BEFORE the nothing-new guard, which compares the final diff and the head:
+    # neither moves when a secret is only in the history, or when the base's
+    # allowlist changes.
+    leaks, scan_note = _secret_findings(repo, pr, meta)
+    scan_note = f"\n\n_{scan_note}_" if scan_note else ""
+    if leaks:
+        _block_on_secrets(repo, pr, meta, leaks, revs, scan_note)
+        return
+    cleared = _secret_blocks_to_clear(revs, scanned=leaks is not None)
+    # A secret block read no code, so clearing one always owes a full review.
+    nothing_new = None if _last_review_was_a_secret_block(revs) else _already_reviewed(
+        repo, pr, meta["head"]["sha"], fingerprinted,
+        title=meta.get("title") or "", commits=commit_messages(repo, pr),
+        body=meta.get("body") or "", revs=revs)
     if nothing_new:
         print(f"nothing new to review: {nothing_new}")
+        # A newer review of ours already stands, so this only retries a
+        # dismissal that failed when that one was posted.
+        _dismiss_secret_blocks(repo, pr, cleared)
         return
 
     # BEFORE THE EARLY RETURN, because the motivating case IS an empty diff.
@@ -4275,6 +4414,7 @@ def main():
                     if lock_findings
                     else _unreviewed_files_note(list(excluded),
                                                 getattr(diff, "oversized", ())))
+            body += scan_note
             event = review_event(lock_findings) if lock_findings else "COMMENT"
             if os.environ.get("DRY"):
                 # DRY's whole contract is that it prints what it WOULD do.
@@ -4291,6 +4431,7 @@ def main():
                                 head_sha=meta["head"]["sha"],
                                 truncated=bool(excluded),
                                 unread=list(excluded), pr_files=list(excluded))
+            _dismiss_secret_blocks(repo, pr, cleared)
             status.done(repo, meta["head"]["sha"], event, ", ".join(filter(None, [
                 f"{len(excluded)} file(s) too large to review" if excluded else "",
                 f"{len(lock_findings)} lockfile finding(s)" if lock_findings else "",
@@ -4299,6 +4440,7 @@ def main():
         why = (f"{skipped} generated/binary file(s), nothing else changed"
                if skipped else "no reviewable text in this change")
         print(f"nothing reviewable ({why})")
+        _dismiss_secret_blocks(repo, pr, cleared)
         # ON THE PR PAGE, not only in the log. This is the one exit that used to
         # leave no status at all, which reads as a reviewer that never ran.
         status.nothing_to_review(repo, meta["head"]["sha"], why)
@@ -4449,6 +4591,7 @@ def main():
                                    # MIXED case keep the wrong advice while a
                                    # helper-level test said otherwise.
                                    oversized=getattr(diff, "oversized", ()))
+    body += scan_note
 
     # LAST CHECK BEFORE POSTING. The agent poll aborts a review whose PR merges
     # mid-run, but the window between the agent finishing and the POST is not
@@ -4485,6 +4628,7 @@ def main():
                          # membership rather than by looking like one.
                          pr_files=list(_diff_paths_with_deletions(whole))
                          + list(pr_paths))
+    _dismiss_secret_blocks(repo, pr, cleared)
     _write_step_summary(repo, pr, posted,
                         _verdict_withheld(body, event)
                         if posted.startswith("COMMENT (") else body)
