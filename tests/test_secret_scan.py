@@ -223,6 +223,18 @@ def pull(origin, monkeypatch):
     return state
 
 
+def _agent_finds_nothing(monkeypatch):
+    monkeypatch.setattr(review, "checkout", lambda *a: None)
+    monkeypatch.setattr(review, "build_context", lambda *a: "")
+    monkeypatch.setattr(review, "conversation", lambda *a: "")
+    monkeypatch.setattr(review, "changed_since_last_review", lambda *a, **k: "")
+    monkeypatch.setattr(review, "build_prompt", lambda *a, **k: ("", ""))
+    monkeypatch.setattr(review, "review_findings", lambda *a: [])
+    monkeypatch.setattr(review, "_look_again", lambda *a: [])
+    monkeypatch.setattr(review, "_revise", lambda found, *a: (found, []))
+    monkeypatch.setattr(review.checks, "run_all", lambda *a, **k: [])
+
+
 def test_a_key_blocks_the_pr_and_the_model_is_never_asked(origin, pull):
     origin.write({"a.py": f'token = "{KEY}"\n'})
     pull["run"]()
@@ -254,6 +266,16 @@ def test_the_scan_can_be_turned_off(origin, pull, monkeypatch):
     assert pull["posted"] == [] and pull["agent"] == 1
 
 
+def test_turning_the_scan_off_is_a_way_out_of_a_block(origin, pull, monkeypatch):
+    origin.write({"a.py": f'token = "{KEY}"\n'})
+    pull["run"]()
+    monkeypatch.setattr(secret_scan, "SECRET_SCAN", "0")
+    monkeypatch.setattr(review, "SECRET_SCAN", "0")
+    _agent_finds_nothing(monkeypatch)
+    pull["run"]()
+    assert pull["dismissed"] == [0]
+
+
 def test_the_same_commit_is_not_blocked_twice(origin, pull):
     origin.write({"a.py": f'token = "{KEY}"\n'})
     pull["run"]()
@@ -273,17 +295,58 @@ def test_a_rewritten_branch_is_reviewed_although_the_diff_is_the_same(origin, pu
     assert pull["agent"] == 1
 
 
-def test_allowing_the_value_on_the_base_clears_it_at_the_same_commit(origin, pull):
+ALLOW = ("[extend]\nuseDefault = true\n[[allowlists]]\n"
+         f"regexes = ['''{KEY}''']\n")
+
+
+def test_allowing_the_value_on_the_base_clears_it_at_the_same_commit(
+        origin, pull, monkeypatch):
     origin.write({"a.py": f'token = "{KEY}"\n'})
     pull["run"]()
-    pull["base_config"] = ("[extend]\nuseDefault = true\n[[allowlists]]\n"
-                           f"regexes = ['''{KEY}''']\n")
+    pull["base_config"] = ALLOW
+    _agent_finds_nothing(monkeypatch)
     pull["run"]()
-    assert len(pull["posted"]) == 1 and pull["agent"] == 1
+    assert len(pull["posted"]) == 2 and pull["dismissed"] == [0]
+
+
+def test_a_review_that_dies_leaves_the_block_standing(origin, pull):
+    origin.write({"a.py": f'token = "{KEY}"\n'})
+    pull["run"]()
+    pull["base_config"] = ALLOW
+    pull["run"]()                               # `checkout` raises
+    assert pull["agent"] == 1 and pull["dismissed"] == []
+
+
+def test_a_clean_branch_with_nothing_to_review_is_unblocked(origin, pull, monkeypatch):
+    origin.write({"a.py": f'token = "{KEY}"\n'})
+    pull["run"]()
+    pull["base_config"] = ALLOW
+    monkeypatch.setattr(review, "pr_diff", lambda *a: ("", [], []))
+    pull["run"]()
+    assert len(pull["posted"]) == 1 and pull["dismissed"] == [0]
+
+
+def test_a_clean_branch_whose_only_file_is_too_large_is_unblocked(
+        origin, pull, monkeypatch):
+    """The third exit. It posts a COMMENT, which clears nothing by itself."""
+    origin.write({"a.py": f'token = "{KEY}"\n'})
+    pull["run"]()
+    pull["base_config"] = ALLOW
+    monkeypatch.setattr(review, "pr_diff", lambda *a: ("", ["big.json"], []))
+    pull["run"]()
+    assert [p["event"] for p in pull["posted"]] == ["REQUEST_CHANGES", "COMMENT"]
     assert pull["dismissed"] == [0]
 
 
-def test_a_clean_scan_leaves_every_other_block_alone(origin, pull):
+def test_a_block_says_when_not_every_commit_was_scanned(origin, pull, monkeypatch):
+    origin.write({"a.py": f'token = "{KEY}"\n'})
+    origin.write({"a.py": "y = 2\n"})
+    monkeypatch.setattr(review, "_paged", lambda *a, **k: [{"sha": origin.shas[0]}])
+    pull["run"]()
+    assert "Only 1 of 2 commits were scanned" in pull["posted"][0]["body"]
+
+
+def test_a_clean_scan_leaves_every_other_block_alone(origin, pull, monkeypatch):
     """A colleague's, and our own about the code."""
     origin.write({"a.py": "y = 2\n"})
     pull["reviews"] += [
@@ -291,15 +354,21 @@ def test_a_clean_scan_leaves_every_other_block_alone(origin, pull):
          "commit_id": "0" * 40, "body": f"**{secret_scan.TITLE}**"},
         {"id": 1, "user": {"login": BOT}, "state": "CHANGES_REQUESTED",
          "commit_id": "0" * 40, "body": "**a bug** — `a.py:1`"}]
+    _agent_finds_nothing(monkeypatch)
     pull["run"]()
-    assert pull["agent"] == 1 and pull["dismissed"] == []
+    assert len(pull["posted"]) == 1 and pull["dismissed"] == []
 
 
-def test_a_scan_that_failed_does_not_clear_a_block(origin, pull, monkeypatch):
+@pytest.mark.parametrize("gone", [True, False])
+def test_without_a_scan_a_block_stays(origin, pull, monkeypatch, gone):
+    """Uninstalling gitleaks is not evidence that the secret was removed."""
     origin.write({"a.py": f'token = "{KEY}"\n'})
     pull["run"]()
-    monkeypatch.setattr(secret_scan, "GITLEAKS_CONFIG", "/nonexistent.toml")
-    with pytest.raises(ReviewError, match="could not be scanned again"):
+    if gone:
+        monkeypatch.setattr(secret_scan, "_binary", lambda: None)
+    else:
+        monkeypatch.setattr(secret_scan, "GITLEAKS_CONFIG", "/nonexistent.toml")
+    with pytest.raises(ReviewError, match="REVIEW_SECRET_SCAN=0"):
         pull["run"]()
     assert pull["dismissed"] == [] and pull["agent"] == 0
 
@@ -309,15 +378,7 @@ def test_the_posted_review_says_when_the_scan_failed(origin, pull, monkeypatch, 
     origin.write({"a.py": "y = 2\n"})
     if broken:
         monkeypatch.setattr(secret_scan, "GITLEAKS_CONFIG", "/nonexistent.toml")
-    monkeypatch.setattr(review, "checkout", lambda *a: None)
-    monkeypatch.setattr(review, "build_context", lambda *a: "")
-    monkeypatch.setattr(review, "conversation", lambda *a: "")
-    monkeypatch.setattr(review, "changed_since_last_review", lambda *a, **k: "")
-    monkeypatch.setattr(review, "build_prompt", lambda *a, **k: ("", ""))
-    monkeypatch.setattr(review, "review_findings", lambda *a: [])
-    monkeypatch.setattr(review, "_look_again", lambda *a: [])
-    monkeypatch.setattr(review, "_revise", lambda found, *a: (found, []))
-    monkeypatch.setattr(review.checks, "run_all", lambda *a, **k: [])
+    _agent_finds_nothing(monkeypatch)
     pull["run"]()
     [r] = pull["posted"]
     assert ("NOT scanned for secrets" in r["body"]) is broken

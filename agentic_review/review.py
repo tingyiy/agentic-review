@@ -4137,35 +4137,41 @@ def _secret_findings(repo, pr, meta):
     return found, note
 
 
-def _clear_secret_blocks(repo, pr, revs, scanned):
-    """Dismiss our own secret blocks once a scan comes back clean.
+def _secret_blocks_to_clear(revs, scanned):
+    """Our own live secret blocks, which a clean scan has just answered.
 
-    `_dismiss_stale_block` will not while the head is where it was, because a
+    `_dismiss_stale_block` leaves them while the head is where it was, because a
     model that changes its mind is not a fix. This is not a model: the same
     commit scans clean when the value has been allowed on the base.
 
-    A scan that did NOT run says nothing about the secret, and going on could
-    end in an approval, which clears the block on GitHub's side. So it raises.
+    RAISES when nothing was scanned, whether the scan failed or gitleaks is no
+    longer installed. Going on could end in an approval, which clears the block
+    on GitHub's side with nobody having looked for the secret. The message names
+    the ways out, so this is a stop and not a trap.
     """
     me = _me()
-    blocks = [r for r in revs if me and (r.get("user") or {}).get("login") == me
+    blocks = [r["id"] for r in revs
+              if me and (r.get("user") or {}).get("login") == me
               and r.get("state") == "CHANGES_REQUESTED"
               and f"**{secret_scan.TITLE}**" in (r.get("body") or "")]
-    if not blocks:
-        return
-    if not scanned and SECRET_SCAN != "0":
-        raise ReviewError("a secret was reported on this PR and the commits could "
-                          "not be scanned again, so it cannot be cleared")
-    for r in blocks:
-        if os.environ.get("DRY"):
-            print(f"  DRY: would dismiss our secret block {r.get('id')}")
-            continue
+    if blocks and not scanned and SECRET_SCAN != "0":
+        raise ReviewError(
+            "a secret was reported on this PR and its commits could not be scanned "
+            "again, so the block stays. Install or fix gitleaks and re-run, dismiss "
+            "that review by hand, or turn the scan off with REVIEW_SECRET_SCAN=0")
+    return blocks
+
+
+def _dismiss_secret_blocks(repo, pr, blocks):
+    """AFTER the new review is posted, for the reason `post_review` gives: a run
+    that dies in between must leave the block standing."""
+    for rid in blocks:
         try:
-            gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews/{r['id']}/dismissals",
+            gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews/{rid}/dismissals",
                method="PUT", body={"message": SECRETS_CLEARED, "event": "DISMISS"})
-            print(f"  dismissed our own secret block ({r['id']})")
+            print(f"  dismissed our own secret block ({rid})")
         except Exception as e:  # noqa: BLE001 — best effort: the block just stays
-            print(f"[pr-review] could not dismiss review {r.get('id')}: "
+            print(f"[pr-review] could not dismiss review {rid}: "
                   f"{type(e).__name__}")
 
 
@@ -4175,7 +4181,7 @@ def _last_review_was_a_secret_block(revs):
     return bool(mine) and f"**{secret_scan.TITLE}**" in (mine[-1].get("body") or "")
 
 
-def _block_on_secrets(repo, pr, meta, leaks, revs):
+def _block_on_secrets(repo, pr, meta, leaks, revs, scan_note=""):
     """Post the secrets and stop: the diff must not reach a model.
 
     NO DIFF FINGERPRINT in the body. Rewriting the branch to drop a key that was
@@ -4190,7 +4196,7 @@ def _block_on_secrets(repo, pr, meta, leaks, revs):
         return
     body = (render(leaks, False, 0, head_sha=head, repo=repo)
             + "\n\n_The rest of this change was not reviewed: it contains a "
-            "secret, so it was not sent to the model._")
+            "secret, so it was not sent to the model._" + scan_note)
     if os.environ.get("DRY"):
         print(f"--- would post REQUEST_CHANGES ---\n{body}")
         return
@@ -4354,11 +4360,11 @@ def main():
     # neither moves when a secret is only in the history, or when the base's
     # allowlist changes.
     leaks, scan_note = _secret_findings(repo, pr, meta)
-    if leaks:
-        _block_on_secrets(repo, pr, meta, leaks, revs)
-        return
-    _clear_secret_blocks(repo, pr, revs, scanned=leaks is not None)
     scan_note = f"\n\n_{scan_note}_" if scan_note else ""
+    if leaks:
+        _block_on_secrets(repo, pr, meta, leaks, revs, scan_note)
+        return
+    cleared = _secret_blocks_to_clear(revs, scanned=leaks is not None)
     # A secret block read no code, so clearing one always owes a full review.
     nothing_new = None if _last_review_was_a_secret_block(revs) else _already_reviewed(
         repo, pr, meta["head"]["sha"], fingerprinted,
@@ -4419,6 +4425,7 @@ def main():
                                 head_sha=meta["head"]["sha"],
                                 truncated=bool(excluded),
                                 unread=list(excluded), pr_files=list(excluded))
+            _dismiss_secret_blocks(repo, pr, cleared)
             status.done(repo, meta["head"]["sha"], event, ", ".join(filter(None, [
                 f"{len(excluded)} file(s) too large to review" if excluded else "",
                 f"{len(lock_findings)} lockfile finding(s)" if lock_findings else "",
@@ -4427,6 +4434,8 @@ def main():
         why = (f"{skipped} generated/binary file(s), nothing else changed"
                if skipped else "no reviewable text in this change")
         print(f"nothing reviewable ({why})")
+        if not os.environ.get("DRY"):
+            _dismiss_secret_blocks(repo, pr, cleared)
         # ON THE PR PAGE, not only in the log. This is the one exit that used to
         # leave no status at all, which reads as a reviewer that never ran.
         status.nothing_to_review(repo, meta["head"]["sha"], why)
@@ -4614,6 +4623,7 @@ def main():
                          # membership rather than by looking like one.
                          pr_files=list(_diff_paths_with_deletions(whole))
                          + list(pr_paths))
+    _dismiss_secret_blocks(repo, pr, cleared)
     _write_step_summary(repo, pr, posted,
                         _verdict_withheld(body, event)
                         if posted.startswith("COMMENT (") else body)
