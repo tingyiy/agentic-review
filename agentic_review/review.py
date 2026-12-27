@@ -4090,17 +4090,28 @@ def _fetch_or_unchanged(key):
     return t
 
 
+SECRETS_CLEARED = ("The secret scan no longer finds a secret in this pull "
+                   "request's commits.")
+
+
 def _secret_findings(repo, pr, meta):
-    """Secrets added by any commit on this PR (see `secret_scan`)."""
+    """`(findings, note)` for secrets added by any commit (see `secret_scan`).
+
+    Findings are None when nothing was scanned, which is not the same as clean.
+    The note is for the posted review: a scan that was tried and fell short must
+    not read as one that passed.
+    """
     if not secret_scan.enabled():
         print("  secret scan: off (gitleaks is not installed, or disabled)")
-        return []
+        return None, ""
+    note = ""
     try:
         shas = [c["sha"] for c in _paged(f"/repos/{ORG}/{repo}/pulls/{pr}/commits")]
         # GitHub lists at most 250 commits of a pull request.
         if len(shas) < (meta.get("commits") or 0):
-            print(f"  secret scan: only {len(shas)} of {meta['commits']} commits "
-                  "are listed by GitHub; the rest are not scanned", flush=True)
+            note = (f"Only {len(shas)} of {meta['commits']} commits were scanned "
+                    "for secrets: GitHub lists no more.")
+            print(f"  secret scan: {note}", flush=True)
         try:
             config = gh(f"/repos/{ORG}/{repo}/contents/.gitleaks.toml"
                         f"?ref={meta['base']['sha']}",
@@ -4120,9 +4131,42 @@ def _secret_findings(repo, pr, meta):
                 raise
             raise ReviewError(f"secret scan: {type(e).__name__}: {e}") from e
         print(f"  secret scan did not run: {type(e).__name__}: {e}", flush=True)
-        return []
+        return None, ("The commits were NOT scanned for secrets: the scan failed "
+                      f"({type(e).__name__}).")
     print(f"  secret scan: {len(shas)} commit(s), {len(found)} finding(s)", flush=True)
-    return found
+    return found, note
+
+
+def _clear_secret_blocks(repo, pr, revs, scanned):
+    """Dismiss our own secret blocks once a scan comes back clean.
+
+    `_dismiss_stale_block` will not while the head is where it was, because a
+    model that changes its mind is not a fix. This is not a model: the same
+    commit scans clean when the value has been allowed on the base.
+
+    A scan that did NOT run says nothing about the secret, and going on could
+    end in an approval, which clears the block on GitHub's side. So it raises.
+    """
+    me = _me()
+    blocks = [r for r in revs if me and (r.get("user") or {}).get("login") == me
+              and r.get("state") == "CHANGES_REQUESTED"
+              and f"**{secret_scan.TITLE}**" in (r.get("body") or "")]
+    if not blocks:
+        return
+    if not scanned and SECRET_SCAN != "0":
+        raise ReviewError("a secret was reported on this PR and the commits could "
+                          "not be scanned again, so it cannot be cleared")
+    for r in blocks:
+        if os.environ.get("DRY"):
+            print(f"  DRY: would dismiss our secret block {r.get('id')}")
+            continue
+        try:
+            gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews/{r['id']}/dismissals",
+               method="PUT", body={"message": SECRETS_CLEARED, "event": "DISMISS"})
+            print(f"  dismissed our own secret block ({r['id']})")
+        except Exception as e:  # noqa: BLE001 — best effort: the block just stays
+            print(f"[pr-review] could not dismiss review {r.get('id')}: "
+                  f"{type(e).__name__}")
 
 
 def _last_review_was_a_secret_block(revs):
@@ -4309,10 +4353,12 @@ def main():
     # BEFORE the nothing-new guard, which compares the final diff and the head:
     # neither moves when a secret is only in the history, or when the base's
     # allowlist changes.
-    leaks = _secret_findings(repo, pr, meta)
+    leaks, scan_note = _secret_findings(repo, pr, meta)
     if leaks:
         _block_on_secrets(repo, pr, meta, leaks, revs)
         return
+    _clear_secret_blocks(repo, pr, revs, scanned=leaks is not None)
+    scan_note = f"\n\n_{scan_note}_" if scan_note else ""
     # A secret block read no code, so clearing one always owes a full review.
     nothing_new = None if _last_review_was_a_secret_block(revs) else _already_reviewed(
         repo, pr, meta["head"]["sha"], fingerprinted,
@@ -4356,6 +4402,7 @@ def main():
                     if lock_findings
                     else _unreviewed_files_note(list(excluded),
                                                 getattr(diff, "oversized", ())))
+            body += scan_note
             event = review_event(lock_findings) if lock_findings else "COMMENT"
             if os.environ.get("DRY"):
                 # DRY's whole contract is that it prints what it WOULD do.
@@ -4530,6 +4577,7 @@ def main():
                                    # MIXED case keep the wrong advice while a
                                    # helper-level test said otherwise.
                                    oversized=getattr(diff, "oversized", ()))
+    body += scan_note
 
     # LAST CHECK BEFORE POSTING. The agent poll aborts a review whose PR merges
     # mid-run, but the window between the agent finishing and the POST is not

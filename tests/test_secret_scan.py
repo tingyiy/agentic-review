@@ -165,7 +165,8 @@ BOT = "review-bot"
 def pull(origin, monkeypatch):
     """`main()` on a pull request whose git and gitleaks are real and whose
     GitHub is this dict."""
-    state = {"reviews": [], "posted": [], "agent": 0, "base_config": None}
+    state = {"reviews": [], "posted": [], "agent": 0, "base_config": None,
+             "dismissed": []}
     real_fetch = secret_scan.fetch
     monkeypatch.setattr(secret_scan, "fetch", lambda url, *a: real_fetch(
         f"file://{origin.path}", *a))
@@ -183,9 +184,15 @@ def pull(origin, monkeypatch):
             if state["base_config"] is None:
                 raise urllib.error.HTTPError(path, 404, "no", {}, None)
             return state["base_config"]
+        if method == "PUT" and path.endswith("/dismissals"):
+            rid = int(path.split("/")[-2])
+            state["dismissed"].append(rid)
+            state["reviews"][rid]["state"] = "DISMISSED"
+            return "{}"
         if method == "POST" and path.endswith("/reviews"):
             state["posted"].append(body)
             state["reviews"].append({
+                "id": len(state["reviews"]),
                 "user": {"login": BOT}, "state": "CHANGES_REQUESTED",
                 "commit_id": origin.shas[-1], "body": body["body"]})
             return "{}"
@@ -273,6 +280,47 @@ def test_allowing_the_value_on_the_base_clears_it_at_the_same_commit(origin, pul
                            f"regexes = ['''{KEY}''']\n")
     pull["run"]()
     assert len(pull["posted"]) == 1 and pull["agent"] == 1
+    assert pull["dismissed"] == [0]
+
+
+def test_a_clean_scan_leaves_every_other_block_alone(origin, pull):
+    """A colleague's, and our own about the code."""
+    origin.write({"a.py": "y = 2\n"})
+    pull["reviews"] += [
+        {"id": 0, "user": {"login": "human"}, "state": "CHANGES_REQUESTED",
+         "commit_id": "0" * 40, "body": f"**{secret_scan.TITLE}**"},
+        {"id": 1, "user": {"login": BOT}, "state": "CHANGES_REQUESTED",
+         "commit_id": "0" * 40, "body": "**a bug** — `a.py:1`"}]
+    pull["run"]()
+    assert pull["agent"] == 1 and pull["dismissed"] == []
+
+
+def test_a_scan_that_failed_does_not_clear_a_block(origin, pull, monkeypatch):
+    origin.write({"a.py": f'token = "{KEY}"\n'})
+    pull["run"]()
+    monkeypatch.setattr(secret_scan, "GITLEAKS_CONFIG", "/nonexistent.toml")
+    with pytest.raises(ReviewError, match="could not be scanned again"):
+        pull["run"]()
+    assert pull["dismissed"] == [] and pull["agent"] == 0
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_the_posted_review_says_when_the_scan_failed(origin, pull, monkeypatch, broken):
+    origin.write({"a.py": "y = 2\n"})
+    if broken:
+        monkeypatch.setattr(secret_scan, "GITLEAKS_CONFIG", "/nonexistent.toml")
+    monkeypatch.setattr(review, "checkout", lambda *a: None)
+    monkeypatch.setattr(review, "build_context", lambda *a: "")
+    monkeypatch.setattr(review, "conversation", lambda *a: "")
+    monkeypatch.setattr(review, "changed_since_last_review", lambda *a, **k: "")
+    monkeypatch.setattr(review, "build_prompt", lambda *a, **k: ("", ""))
+    monkeypatch.setattr(review, "review_findings", lambda *a: [])
+    monkeypatch.setattr(review, "_look_again", lambda *a: [])
+    monkeypatch.setattr(review, "_revise", lambda found, *a: (found, []))
+    monkeypatch.setattr(review.checks, "run_all", lambda *a, **k: [])
+    pull["run"]()
+    [r] = pull["posted"]
+    assert ("NOT scanned for secrets" in r["body"]) is broken
 
 
 def test_the_shared_config_applies_when_the_base_has_none(origin, pull, monkeypatch, tmp_path):
