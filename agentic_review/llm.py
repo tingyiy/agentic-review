@@ -304,10 +304,17 @@ def _to_responses(payload):
 def _from_responses(body):
     """A Responses API reply as a chat-completions one."""
     text, calls = [], []
+    # WHY THERE IS NO ANSWER, when there is none: all of these arrive as a 200.
+    # `_post` tallies the tokens, then raises it as transient.
+    why = (body.get("error") or {}).get("message") or body.get("status")
+    unanswered = why if body.get("status") == "failed" else None
     for item in body.get("output") or []:
         if item.get("type") == "message":
-            text += [c["text"] for c in item.get("content") or []
-                     if c.get("type") == "output_text"]
+            for part in item.get("content") or []:
+                if part.get("type") == "output_text":
+                    text.append(part["text"])
+                elif part.get("type") == "refusal":
+                    unanswered = f"refused: {part.get('refusal')}"
         elif item.get("type") == "function_call":
             calls.append({"id": item["call_id"], "type": "function",
                           "function": {"name": item["name"],
@@ -315,19 +322,18 @@ def _from_responses(body):
     message = {"role": "assistant", "content": "".join(text)}
     if calls:
         message["tool_calls"] = calls
+    finish = "tool_calls" if calls else "stop"
     if body.get("status") == "incomplete":
         why = (body.get("incomplete_details") or {}).get("reason")
-        if why != "max_output_tokens":
-            # The output side of `_FLAGGED`, and the same answer to it.
-            raise _Retryable(f"openai cut the reply short: {why}")
-        finish = "length"
-    else:
-        finish = "tool_calls" if calls else "stop"
+        if why == "max_output_tokens":
+            finish = "length"
+        else:
+            unanswered = f"cut short: {why}"
     usage = body.get("usage") or {}
     return {
-        # `failed` arrives as a 200. No choices is what `_post` calls transient.
-        "choices": ([] if body.get("status") == "failed"
-                    else [{"message": message, "finish_reason": finish}]),
+        "choices": [] if unanswered else [{"message": message,
+                                           "finish_reason": finish}],
+        "unanswered": unanswered,
         "usage": {"prompt_tokens": usage.get("input_tokens"),
                   "completion_tokens": usage.get("output_tokens"),
                   "prompt_tokens_details": usage.get("input_tokens_details")}}
@@ -476,6 +482,7 @@ def _post(url, key, payload, timeout, provider, model):
     req.add_header("Authorization", f"Bearer {key}")
     req.add_header("Content-Type", "application/json")
     started = time.monotonic()
+    unanswered = None
     mark = [0]
 
     agent_turn = bool(payload.get("tools"))
@@ -507,6 +514,7 @@ def _post(url, key, payload, timeout, provider, model):
                 body = json.loads(r.read().decode())
                 if responses:
                     body = _from_responses(body)
+                    unanswered = body["unanswered"]
                 usage = body.get("usage")
                 choices = body.get("choices") or []
                 choice = choices[0] if choices else None
@@ -569,7 +577,8 @@ def _post(url, key, payload, timeout, provider, model):
                          f"{type(e).__name__}: {e}")
     _record(provider, model, {"usage": usage}, headers)
     if choice is None:
-        raise _Retryable(f"{provider} returned no choices")
+        raise _Retryable(f"{provider} returned no choices"
+                         + (f" ({unanswered})" if unanswered else ""))
     return choice
 
 

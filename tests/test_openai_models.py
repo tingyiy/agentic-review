@@ -139,11 +139,13 @@ def test_a_cut_off_answer_is_still_a_truncation(wire):
 
 
 @pytest.mark.parametrize("failure", [
-    _reply(status="failed"),
+    _reply(status="failed", error={"message": "server_error"}),
     _error(429, b'{"error":{"code":"insufficient_quota"}}'),
     _error(400, FLAGGED),
     _reply(status="incomplete", incomplete_details={"reason": "content_filter"}),
-], ids=["failed-with-a-200", "out-of-quota", "prompt-filter", "reply-filter"])
+    _reply({"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}),
+], ids=["failed-with-a-200", "out-of-quota", "prompt-filter", "reply-filter",
+        "refusal"])
 def test_openrouter_answers_when_openai_will_not(wire, failure):
     wire.openai = failure
     assert _turn(max_tokens=1000)["content"] == "from openrouter"
@@ -155,12 +157,19 @@ def test_openrouter_answers_when_openai_will_not(wire, failure):
     assert "temperature" not in sent
 
 
-def test_a_filtered_reply_is_named_when_there_is_no_backup(wire, monkeypatch):
+@pytest.mark.parametrize("reply,named", [
+    (_reply(status="failed", error={"message": "server_error"}), "server_error"),
+    (_reply(status="incomplete", incomplete_details={"reason": "content_filter"}),
+     "content_filter"),
+    (_reply({"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}),
+     "refused: no"),
+])
+def test_no_answer_is_named_and_still_billed(wire, monkeypatch, reply, named):
     monkeypatch.delenv("OPENROUTER_API_KEY")
-    wire.openai = _reply(status="incomplete",
-                         incomplete_details={"reason": "content_filter"})
-    with pytest.raises(llm.ReviewError, match="content_filter"):
+    wire.openai = reply
+    with pytest.raises(llm.ReviewError, match=named):
         _turn()
+    assert llm.USAGE["prompt"] == 100
 
 
 def test_any_other_400_is_ours_and_is_not_paid_for_twice(wire):
