@@ -4166,6 +4166,9 @@ def _dismiss_secret_blocks(repo, pr, blocks):
     """AFTER the new review is posted, for the reason `post_review` gives: a run
     that dies in between must leave the block standing."""
     for rid in blocks:
+        if os.environ.get("DRY"):
+            print(f"  DRY: would dismiss our own secret block ({rid})")
+            continue
         try:
             gh(f"/repos/{ORG}/{repo}/pulls/{pr}/reviews/{rid}/dismissals",
                method="PUT", body={"message": SECRETS_CLEARED, "event": "DISMISS"})
@@ -4372,6 +4375,9 @@ def main():
         body=meta.get("body") or "", revs=revs)
     if nothing_new:
         print(f"nothing new to review: {nothing_new}")
+        # A newer review of ours already stands, so this only retries a
+        # dismissal that failed when that one was posted.
+        _dismiss_secret_blocks(repo, pr, cleared)
         return
 
     # BEFORE THE EARLY RETURN, because the motivating case IS an empty diff.
@@ -4434,8 +4440,7 @@ def main():
         why = (f"{skipped} generated/binary file(s), nothing else changed"
                if skipped else "no reviewable text in this change")
         print(f"nothing reviewable ({why})")
-        if not os.environ.get("DRY"):
-            _dismiss_secret_blocks(repo, pr, cleared)
+        _dismiss_secret_blocks(repo, pr, cleared)
         # ON THE PR PAGE, not only in the log. This is the one exit that used to
         # leave no status at all, which reads as a reviewer that never ran.
         status.nothing_to_review(repo, meta["head"]["sha"], why)

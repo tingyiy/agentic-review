@@ -338,6 +338,35 @@ def test_a_clean_branch_whose_only_file_is_too_large_is_unblocked(
     assert pull["dismissed"] == [0]
 
 
+def test_a_dismissal_that_failed_is_tried_again(origin, pull, monkeypatch):
+    origin.write({"a.py": f'token = "{KEY}"\n'})
+    pull["run"]()
+    pull["base_config"] = ALLOW
+    _agent_finds_nothing(monkeypatch)
+    working = review.gh
+
+    def refuses(path, *a, **k):
+        if path.endswith("/dismissals"):
+            raise OSError("down")
+        return working(path, *a, **k)
+    monkeypatch.setattr(review, "gh", refuses)
+    pull["run"]()
+    assert len(pull["posted"]) == 2 and pull["dismissed"] == []
+    monkeypatch.setattr(review, "gh", working)
+    pull["run"]()
+    assert len(pull["posted"]) == 2 and pull["dismissed"] == [0]
+
+
+def test_a_dry_run_dismisses_nothing(origin, pull, monkeypatch):
+    origin.write({"a.py": f'token = "{KEY}"\n'})
+    pull["run"]()
+    pull["base_config"] = ALLOW
+    monkeypatch.setenv("DRY", "1")
+    monkeypatch.setattr(review, "pr_diff", lambda *a: ("", [], []))
+    pull["run"]()
+    assert pull["dismissed"] == []
+
+
 def test_a_block_says_when_not_every_commit_was_scanned(origin, pull, monkeypatch):
     origin.write({"a.py": f'token = "{KEY}"\n'})
     origin.write({"a.py": "y = 2\n"})
