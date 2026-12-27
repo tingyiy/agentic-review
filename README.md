@@ -108,20 +108,22 @@ failure was.
 ## What it does, in order
 
 1. Fetches the diff; drops lockfiles, images and build output.
-2. Skips entirely if nothing has changed since its last review **and** nobody
+2. Scans every commit on the PR for secrets (below). If it finds one, it blocks
+   the PR and stops: the diff is not sent to the model.
+3. Skips entirely if nothing has changed since its last review **and** nobody
    has replied — a reply is something new.
-3. Checks out the PR head into a temp directory.
-4. Builds the context block: the repository's own `CLAUDE.md`/`AGENTS.md`
+4. Checks out the PR head into a temp directory.
+5. Builds the context block: the repository's own `CLAUDE.md`/`AGENTS.md`
    (root and beside every changed file), the ticket the title names, any ticket
    or pull request the description mentions, and a map of the tree.
-5. Runs the agent loop, logging **every turn**: number, tool, arguments,
+6. Runs the agent loop, logging **every turn**: number, tool, arguments,
    latency, finish reason.
-6. If it found nothing, asks it to show its work before approving.
-7. Scores its own findings and drops the ones it cannot stand behind.
-8. Adds the deterministic checks — ticket id in the title, that ticket moved
+7. If it found nothing, asks it to show its work before approving.
+8. Scores its own findings and drops the ones it cannot stand behind.
+9. Adds the deterministic checks — ticket id in the title, that ticket moved
    out of *To Do* on the tracker, a session link on agent-written commits,
    oversized convention docs.
-9. Posts one review, with each finding linked to the exact blob it read.
+10. Posts one review, with each finding linked to the exact blob it read.
 
 ## Install
 
@@ -151,6 +153,21 @@ The token also needs **Commit statuses: read and write** for the
 runs, the verdict when it posts). Without it the status is skipped with one
 log line and the review still posts.
 
+### Secrets in commits
+
+With [gitleaks](https://github.com/gitleaks/gitleaks) installed, every commit on
+the PR is scanned, not just the final diff, so a key that was added and then
+deleted still counts. Committing an environment file (`.env`, `.env.prod`; not
+`.env.example`) is a finding by its name alone. The finding names the file, line
+and commit, never the value.
+
+To allow a value that is not a secret, add it to `.gitleaks.toml` on the default
+branch. A pull request cannot excuse itself: its own `.gitleaks.toml`,
+`.gitleaksignore` and `gitleaks:allow` comments are not read.
+
+By the time a PR is reviewed the secret has been pushed, so a finding always
+means replacing it. A commit hook is what stops it earlier.
+
 ### Configuration
 
 Everything lives in `agentic_review/config.py` and every value has a working
@@ -163,6 +180,8 @@ default:
 | `REVIEW_TICKET_PATTERN` | `[A-Z][A-Z0-9]+-\d+` | empty disables the title check |
 | `REVIEW_JIRA_SITE` | *(unset)* | empty disables ticket context |
 | `REVIEW_REQUIRE_TICKET_STARTED` | `1` | `0` disables the 🟡 for a title ticket still in Jira's *To Do* status category; needs the tracker configured |
+| `REVIEW_SECRET_SCAN` | `auto` | `auto` scans when `gitleaks` is installed; `required` fails the review when it cannot scan; `0` is off |
+| `REVIEW_GITLEAKS_CONFIG` | *(unset)* | a gitleaks config for repositories that have no `.gitleaks.toml` on the default branch |
 | `REVIEW_CONVENTION_DOCS` | `CLAUDE.md,AGENTS.md,CONTRIBUTING.md,README.md` | what counts as the rules |
 | `REVIEW_AGENT_TIMEOUT` | `900` | wall clock for one pass |
 | `REVIEW_ALERT_COMMAND` | *(unset)* | shell command that receives failures on stdin |

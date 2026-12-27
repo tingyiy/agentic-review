@@ -61,3 +61,12 @@ def _no_commit_status(monkeypatch):
                         lambda repo, sha, state, description:
                         sent.append((repo, sha, state, description)) or True)
     return sent
+
+
+@pytest.fixture(autouse=True)
+def _no_secret_scan(request, monkeypatch):
+    """Off by default, so a machine with gitleaks installed does not send every
+    `main()`-driving test to the network. `test_secret_scan.py` turns it on."""
+    from agentic_review import secret_scan
+    if request.module.__name__ != "test_secret_scan":
+        monkeypatch.setattr(secret_scan, "enabled", lambda: False)

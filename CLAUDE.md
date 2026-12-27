@@ -19,6 +19,7 @@ our box belongs behind an environment variable, not in a module.
 | `context.py` | what the reviewer is TOLD: convention docs, repo map, linked PRs |
 | `tracker.py` | read-only Jira |
 | `checks.py` | deterministic findings — arithmetic, not judgement |
+| `secret_scan.py` | gitleaks over every commit, BEFORE the agent |
 | `review.py` | the orchestration, and every guard the PR flow has earned |
 | `config.py` | everything an adopter has to set |
 
@@ -61,7 +62,8 @@ consumer would move the risk without reducing it.
 - **`PRClosed` exits 0, `Superseded` exits 1.** The second owed a review and did
   not produce one; the first has no PR left to be red about.
 - **Deterministic checks run AFTER the agent** so the model never sees them and
-  cannot be nudged into repeating or arguing with one.
+  cannot be nudged into repeating or arguing with one. The secret scan is the
+  exception: it runs before, so a committed key never reaches a provider.
 - **Every truncation says so in the text the model reads.** A silent one teaches
   it that it has seen everything.
 

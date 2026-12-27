@@ -69,6 +69,15 @@ JIRA_SITE = os.environ.get("REVIEW_JIRA_SITE", "")
 #: Needs the tracker configured; without it there is no status to read.
 REQUIRE_TICKET_STARTED = os.environ.get("REVIEW_REQUIRE_TICKET_STARTED", "1") != "0"
 
+#: Scan every commit on the PR for secrets with `gitleaks`, before the model sees
+#: anything. `auto` scans when gitleaks is installed; `required` fails the review
+#: when it cannot scan; `0` is off.
+SECRET_SCAN = os.environ.get("REVIEW_SECRET_SCAN", "auto").strip().lower()
+
+#: A gitleaks config for every repository without a `.gitleaks.toml` of its own
+#: on the PR's base commit. Empty uses gitleaks' defaults.
+GITLEAKS_CONFIG = os.environ.get("REVIEW_GITLEAKS_CONFIG", "")
+
 #: Files whose contents are handed to the reviewer verbatim, in this order,
 #: when they exist at the repository root or beside a changed file.
 #: The commit-status context the reviewer sets on the PR head (pending while it
