@@ -63,7 +63,8 @@ class TestTheGateIsEvaluatedOnceAndCopiedExactly:
 class TestHostedRuns:
     def test_the_secrets_are_declared_and_optional(self, wf):
         secrets = wf[True]["workflow_call"]["secrets"]
-        for name in ("FIREWORKS_API_KEY", "OPENROUTER_API_KEY", "REVIEW_GITHUB_TOKEN"):
+        for name in ("FIREWORKS_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY",
+                     "REVIEW_GITHUB_TOKEN"):
             assert secrets[name]["required"] is False, name
 
     def test_an_empty_secret_never_shadows_a_self_hosted_environment(self, wf):

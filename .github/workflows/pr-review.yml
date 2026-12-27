@@ -71,6 +71,8 @@ on:
       # holds its own.
       FIREWORKS_API_KEY:
         required: false
+      OPENAI_API_KEY:
+        required: false
       OPENROUTER_API_KEY:
         required: false
       REVIEW_GITHUB_TOKEN:
@@ -177,16 +179,18 @@ jobs:
           REVIEW_TICKET_PATTERN: ${{ inputs.ticket_pattern }}
           REVIEW_BOT_LOGIN: ${{ inputs.bot_login }}
           IN_FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+          IN_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           IN_OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           IN_REVIEW_GITHUB_TOKEN: ${{ secrets.REVIEW_GITHUB_TOKEN }}
           IN_ACTIONS_TOKEN: ${{ inputs.post_as_actions_bot && github.token || '' }}
         run: |
           set -euo pipefail
           [ -n "$IN_FIREWORKS_API_KEY" ] && export FIREWORKS_API_KEY="$IN_FIREWORKS_API_KEY"
+          [ -n "$IN_OPENAI_API_KEY" ] && export OPENAI_API_KEY="$IN_OPENAI_API_KEY"
           [ -n "$IN_OPENROUTER_API_KEY" ] && export OPENROUTER_API_KEY="$IN_OPENROUTER_API_KEY"
           [ -n "$IN_REVIEW_GITHUB_TOKEN" ] && export REVIEW_GITHUB_TOKEN="$IN_REVIEW_GITHUB_TOKEN"
           [ -n "$IN_ACTIONS_TOKEN" ] && export REVIEW_GITHUB_TOKEN="$IN_ACTIONS_TOKEN"
-          if [ -z "${FIREWORKS_API_KEY:-}" ] && [ -z "$REVIEW_ENV_FILES" ]; then
+          if [ -z "${FIREWORKS_API_KEY:-}${OPENAI_API_KEY:-}" ] && [ -z "$REVIEW_ENV_FILES" ]; then
             echo "no model key in this run (a fork's pull request gets no secrets) — not reviewing"
             exit 0
           fi
@@ -202,16 +206,18 @@ jobs:
           REVIEW_ENV_FILES: ${{ inputs.env_files }}
           REVIEW_BOT_LOGIN: ${{ inputs.bot_login }}
           IN_FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+          IN_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           IN_OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           IN_REVIEW_GITHUB_TOKEN: ${{ secrets.REVIEW_GITHUB_TOKEN }}
           IN_ACTIONS_TOKEN: ${{ inputs.post_as_actions_bot && github.token || '' }}
         run: |
           set -euo pipefail
           [ -n "$IN_FIREWORKS_API_KEY" ] && export FIREWORKS_API_KEY="$IN_FIREWORKS_API_KEY"
+          [ -n "$IN_OPENAI_API_KEY" ] && export OPENAI_API_KEY="$IN_OPENAI_API_KEY"
           [ -n "$IN_OPENROUTER_API_KEY" ] && export OPENROUTER_API_KEY="$IN_OPENROUTER_API_KEY"
           [ -n "$IN_REVIEW_GITHUB_TOKEN" ] && export REVIEW_GITHUB_TOKEN="$IN_REVIEW_GITHUB_TOKEN"
           [ -n "$IN_ACTIONS_TOKEN" ] && export REVIEW_GITHUB_TOKEN="$IN_ACTIONS_TOKEN"
-          if [ -z "${FIREWORKS_API_KEY:-}" ] && [ -z "$REVIEW_ENV_FILES" ]; then
+          if [ -z "${FIREWORKS_API_KEY:-}${OPENAI_API_KEY:-}" ] && [ -z "$REVIEW_ENV_FILES" ]; then
             echo "no model key in this run — not checking"
             exit 0
           fi
