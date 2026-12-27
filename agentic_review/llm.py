@@ -317,7 +317,10 @@ def _from_responses(body):
         message["tool_calls"] = calls
     if body.get("status") == "incomplete":
         why = (body.get("incomplete_details") or {}).get("reason")
-        finish = "length" if why == "max_output_tokens" else why
+        if why != "max_output_tokens":
+            # The output side of `_FLAGGED`, and the same answer to it.
+            raise _Retryable(f"openai cut the reply short: {why}")
+        finish = "length"
     else:
         finish = "tool_calls" if calls else "stop"
     usage = body.get("usage") or {}

@@ -142,7 +142,8 @@ def test_a_cut_off_answer_is_still_a_truncation(wire):
     _reply(status="failed"),
     _error(429, b'{"error":{"code":"insufficient_quota"}}'),
     _error(400, FLAGGED),
-], ids=["failed-with-a-200", "out-of-quota", "prompt-filter"])
+    _reply(status="incomplete", incomplete_details={"reason": "content_filter"}),
+], ids=["failed-with-a-200", "out-of-quota", "prompt-filter", "reply-filter"])
 def test_openrouter_answers_when_openai_will_not(wire, failure):
     wire.openai = failure
     assert _turn(max_tokens=1000)["content"] == "from openrouter"
@@ -152,6 +153,14 @@ def test_openrouter_answers_when_openai_will_not(wire, failure):
     assert sent["reasoning"] == {"effort": "medium"}
     assert sent["max_tokens"] == 31_000
     assert "temperature" not in sent
+
+
+def test_a_filtered_reply_is_named_when_there_is_no_backup(wire, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    wire.openai = _reply(status="incomplete",
+                         incomplete_details={"reason": "content_filter"})
+    with pytest.raises(llm.ReviewError, match="content_filter"):
+        _turn()
 
 
 def test_any_other_400_is_ours_and_is_not_paid_for_twice(wire):
