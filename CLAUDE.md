@@ -14,7 +14,7 @@ our box belongs behind an environment variable, not in a module.
 | module | what it owns |
 |---|---|
 | `agent.py` | the tool loop. `read_file` / `grep` / `list_files`, contained to the checkout root, turn cap, wall clock, **every turn logged** |
-| `llm.py` | chat + chat_with_tools, Fireworks → OpenRouter failover, `parse_json_reply` |
+| `llm.py` | chat + chat_with_tools, Fireworks or OpenAI → OpenRouter failover, `parse_json_reply` |
 | `github.py` | credentials and the raw REST call |
 | `context.py` | what the reviewer is TOLD: convention docs, repo map, linked PRs |
 | `tracker.py` | read-only Jira |

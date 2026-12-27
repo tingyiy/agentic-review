@@ -31,6 +31,10 @@ from .errors import ReviewError
 
 FIREWORKS_URL = "https://api.fireworks.ai/inference/v1/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+#: Not `/v1/chat/completions`: there gpt-6-luna answers 400 to function tools
+#: with any `reasoning_effort` but "none". `_post` translates both ways, so
+#: only this URL knows the difference.
+OPENAI_URL = "https://api.openai.com/v1/responses"
 
 #: SCRUM-1376: was deepseek-v4-flash-0731 until Fireworks removed it from
 #: serverless on 2026-09-25. The move was FORCED, so the question this time was
@@ -38,8 +42,15 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 #: but "did anything regress". Re-checked the constraint that disqualified
 #: GLM-5.3-Flash before swapping: the replacement accepts
 #: `reasoning_effort: "none"` and returns 0 reasoning chars, same 1M context.
-DEFAULT_MODEL = os.environ.get(
-    "REVIEW_MODEL", "accounts/fireworks/models/deepseek-v4p1-flash")
+#: Read through `env` so the box's env file can switch every repository at once.
+DEFAULT_MODEL = (env.get("REVIEW_MODEL")
+                 or "accounts/fireworks/models/deepseek-v4p1-flash")
+
+
+def _is_openai(model):
+    """`openai/<model>` runs on OpenAI, and on OpenRouter under the same name."""
+    return model.startswith("openai/")
+
 
 #: The same model on a second provider, used ONLY when the first one is the
 #: broken party. Fireworks served 503 "service overloaded" on 13 of 15 probes on
@@ -69,7 +80,15 @@ FAILOVER_MODEL_MAP = {
 #: AGENT the deliberation belongs in the loop anyway: each tool result is
 #: grounded evidence, which is worth more than unbounded thinking about a diff
 #: the model has not looked past.
-DEFAULT_REASONING_EFFORT = "none"
+#:
+#: OPENAI IS THE EXCEPTION. Six PRs, n=3, findings judged blind, 2026-12-27:
+#: gpt-6-luna at "medium" made 34 findings of which 1 was wrong; at "none" it
+#: made about one per review and four of 17 reviews found nothing.
+DEFAULT_REASONING_EFFORT = (env.get("REVIEW_REASONING_EFFORT")
+                            or ("medium" if _is_openai(DEFAULT_MODEL) else "none"))
+#: OpenAI counts reasoning against the output budget, and callers size theirs
+#: for the answer (`objection` asks for 300). Added on top when reasoning is on.
+REASONING_ALLOWANCE = 30_000
 
 #: MEASURED, AND IT DOES NOT MATTER. The model card recommends temperature
 #: 1.0, the reviewer has run at 0.2 since it began, and a low temperature is
@@ -210,6 +229,16 @@ def _is_model_gone(code, body):
     return code == 404 and bool(_MODEL_GONE.search(body or ""))
 
 
+#: OPENAI'S PROMPT FILTER, wearing a 400. One of 36 luna reviews in the
+#: 2026-12-27 eval died on it at turn 7, on a diff about auth. Whether the
+#: other route answers is luck, but the alternative is no review.
+_FLAGGED = re.compile(r"flagged as potentially violating", re.I)
+
+
+def _is_flagged(code, body):
+    return code == 400 and bool(_FLAGGED.search(body or ""))
+
+
 def model_label(model=None):
     """The bare model name, for report text that must not go stale.
 
@@ -229,6 +258,85 @@ def _reasoning_payload(effort, failover=False):
         return {"reasoning": {"enabled": False} if effort == "none"
                 else {"effort": effort}}
     return {"reasoning_effort": effort}
+
+
+def _openai_payload(payload):
+    """What a reasoning model takes: no sampling fields, and room to reason."""
+    out = {k: v for k, v in payload.items()
+           if k not in ("temperature", "repetition_penalty")}
+    if out.get("reasoning_effort") not in (None, "none"):
+        out["max_tokens"] += REASONING_ALLOWANCE
+    return out
+
+
+def _to_responses(payload):
+    """A chat-completions payload as a Responses API one."""
+    items = []
+    for m in payload["messages"]:
+        content = m.get("content") or ""
+        if m["role"] == "tool":
+            items.append({"type": "function_call_output",
+                          "call_id": m["tool_call_id"], "output": content})
+            continue
+        if content:
+            items.append({"role": m["role"], "content": content})
+        for call in m.get("tool_calls") or []:
+            fn = call["function"]
+            items.append({"type": "function_call", "call_id": call["id"],
+                          "name": fn["name"], "arguments": fn["arguments"]})
+    out = {"model": payload["model"].split("/", 1)[1], "input": items,
+           "max_output_tokens": payload["max_tokens"], "store": False}
+    if payload.get("reasoning_effort"):
+        out["reasoning"] = {"effort": payload["reasoning_effort"]}
+    if payload.get("tools"):
+        # `strict` defaults to TRUE here and to false on chat completions.
+        out["tools"] = [{"type": "function", "strict": False, **t["function"]}
+                        for t in payload["tools"]]
+        out["tool_choice"] = payload.get("tool_choice", "auto")
+    shape = payload.get("response_format")
+    if shape:
+        out["text"] = {"format": (
+            {"type": "json_schema", "strict": False, **shape["json_schema"]}
+            if shape["type"] == "json_schema" else shape)}
+    return out
+
+
+def _from_responses(body):
+    """A Responses API reply as a chat-completions one."""
+    text, calls = [], []
+    # WHY THERE IS NO ANSWER, when there is none: all of these arrive as a 200.
+    # `_post` tallies the tokens, then raises it as transient.
+    why = (body.get("error") or {}).get("message") or body.get("status")
+    unanswered = why if body.get("status") == "failed" else None
+    for item in body.get("output") or []:
+        if item.get("type") == "message":
+            for part in item.get("content") or []:
+                if part.get("type") == "output_text":
+                    text.append(part["text"])
+                elif part.get("type") == "refusal":
+                    unanswered = f"refused: {part.get('refusal')}"
+        elif item.get("type") == "function_call":
+            calls.append({"id": item["call_id"], "type": "function",
+                          "function": {"name": item["name"],
+                                       "arguments": item["arguments"]}})
+    message = {"role": "assistant", "content": "".join(text)}
+    if calls:
+        message["tool_calls"] = calls
+    finish = "tool_calls" if calls else "stop"
+    if body.get("status") == "incomplete":
+        why = (body.get("incomplete_details") or {}).get("reason")
+        if why == "max_output_tokens":
+            finish = "length"
+        else:
+            unanswered = f"cut short: {why}"
+    usage = body.get("usage") or {}
+    return {
+        "choices": [] if unanswered else [{"message": message,
+                                           "finish_reason": finish}],
+        "unanswered": unanswered,
+        "usage": {"prompt_tokens": usage.get("input_tokens"),
+                  "completion_tokens": usage.get("output_tokens"),
+                  "prompt_tokens_details": usage.get("input_tokens_details")}}
 
 
 #: THE LOOP GUARD. deepseek-v4-flash with reasoning off thinks aloud in
@@ -364,13 +472,17 @@ def _post(url, key, payload, timeout, provider, model):
     # non-streaming shape is rebuilt from the chunks (`_read_stream`), so
     # nothing above this function knows the difference — except that a
     # repeating reply now costs seconds instead of the whole budget.
-    payload = dict(payload, stream=True,
-                   stream_options={"include_usage": True})
+    # OpenAI is not streamed: the guard is for a model that narrates with
+    # reasoning off, and a reasoning model's thinking never reaches `content`.
+    responses = url == OPENAI_URL
+    payload = (_to_responses(payload) if responses else
+               dict(payload, stream=True, stream_options={"include_usage": True}))
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  method="POST")
     req.add_header("Authorization", f"Bearer {key}")
     req.add_header("Content-Type", "application/json")
     started = time.monotonic()
+    unanswered = None
     mark = [0]
 
     agent_turn = bool(payload.get("tools"))
@@ -400,6 +512,9 @@ def _post(url, key, payload, timeout, provider, model):
             if "json" in (headers.get("content-type") or ""):
                 # A provider that ignored `stream`. The old shape, unchanged.
                 body = json.loads(r.read().decode())
+                if responses:
+                    body = _from_responses(body)
+                    unanswered = body["unanswered"]
                 usage = body.get("usage")
                 choices = body.get("choices") or []
                 choice = choices[0] if choices else None
@@ -443,7 +558,7 @@ def _post(url, key, payload, timeout, provider, model):
         #
         # AND A MODEL THE PROVIDER CLAIMS NOT TO HAVE — see `_MODEL_GONE`.
         if (e.code >= 500 or e.code == 429 or _is_edge_block(e.code, detail)
-                or _is_model_gone(e.code, detail)):
+                or _is_model_gone(e.code, detail) or _is_flagged(e.code, detail)):
             raise _Retryable(f"{provider} {model} -> {e.code}: {detail}")
         raise ReviewError(f"{provider} {model} -> {e.code}: {detail}")
     except urllib.error.URLError as e:
@@ -462,7 +577,8 @@ def _post(url, key, payload, timeout, provider, model):
                          f"{type(e).__name__}: {e}")
     _record(provider, model, {"usage": usage}, headers)
     if choice is None:
-        raise _Retryable(f"{provider} returned no choices")
+        raise _Retryable(f"{provider} returned no choices"
+                         + (f" ({unanswered})" if unanswered else ""))
     return choice
 
 
@@ -496,16 +612,20 @@ _PREFER_FAILOVER = False
 
 def _with_failover(payload, timeout, reasoning_effort, extract):
     global _PREFER_FAILOVER
-    key = env.get("FIREWORKS_API_KEY")
-    if not key:
-        raise ReviewError("FIREWORKS_API_KEY not set")
     model = payload["model"]
+    if _is_openai(model):
+        name, url, key_name, alt_model = "openai", OPENAI_URL, "OPENAI_API_KEY", model
+        payload = _openai_payload(payload)
+    else:
+        name, url, key_name = "fireworks", FIREWORKS_URL, "FIREWORKS_API_KEY"
+        alt_model = FAILOVER_MODEL_MAP.get(model)
+    key = env.get(key_name)
+    if not key:
+        raise ReviewError(f"{key_name} not set")
     alt_key = env.get("OPENROUTER_API_KEY")
-    alt_model = FAILOVER_MODEL_MAP.get(model)
 
-    def fireworks():
-        return extract(_post(FIREWORKS_URL, key, payload, timeout,
-                             "fireworks", model), "fireworks", model)
+    def primary():
+        return extract(_post(url, key, payload, timeout, name, model), name, model)
 
     def openrouter():
         alt = dict(payload, model=alt_model)
@@ -519,27 +639,27 @@ def _with_failover(payload, timeout, reasoning_effort, extract):
         try:
             return openrouter()
         except _Retryable as first:
-            print(f"openrouter failed ({first}); trying fireworks",
+            print(f"openrouter failed ({first}); trying {name}",
                   file=sys.stderr)
             try:
-                return fireworks()
+                return primary()
             except _Retryable as second:
                 raise ReviewError(f"both providers failed — openrouter: {first}"
-                                  f" | fireworks: {second}")
+                                  f" | {name}: {second}")
     try:
-        return fireworks()
+        return primary()
     except _Retryable as first:
         if not can_fail_over:
             why = ("OPENROUTER_API_KEY not set" if not alt_key
                    else f"no failover mapping for {model}")
             raise ReviewError(f"{first} — no failover ({why})")
-        print(f"fireworks failed ({first}); failing over to {alt_model} "
+        print(f"{name} failed ({first}); failing over to openrouter {alt_model} "
               f"for the rest of this run", file=sys.stderr)
         _PREFER_FAILOVER = True
         try:
             return openrouter()
         except _Retryable as second:
-            raise ReviewError(f"both providers failed — fireworks: {first} | "
+            raise ReviewError(f"both providers failed — {name}: {first} | "
                               f"openrouter: {second}")
 
 
