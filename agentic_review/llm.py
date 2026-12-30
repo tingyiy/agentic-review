@@ -42,9 +42,10 @@ OPENAI_URL = "https://api.openai.com/v1/responses"
 #: but "did anything regress". Re-checked the constraint that disqualified
 #: GLM-5.3-Flash before swapping: the replacement accepts
 #: `reasoning_effort: "none"` and returns 0 reasoning chars, same 1M context.
+#: Now `-1214`: Fireworks removes the undated id from serverless on 2027-01-19.
 #: Read through `env` so the box's env file can switch every repository at once.
 DEFAULT_MODEL = (env.get("REVIEW_MODEL")
-                 or "accounts/fireworks/models/deepseek-v4p1-flash")
+                 or "accounts/fireworks/models/deepseek-v4p1-flash-1214")
 
 
 def _is_openai(model):
@@ -57,10 +58,12 @@ def _is_openai(model):
 #: 2026-08-11; three retries two seconds apart against a sustained overload is
 #: not a recovery strategy, it is the same failure three times.
 #: The two providers spell this model DIFFERENTLY and each 400s/404s on the
-#: other's form — Fireworks `deepseek-v4p1-flash`, OpenRouter
-#: `deepseek/deepseek-v4.1-flash`. A find-and-replace leaves a working primary
+#: other's form — Fireworks `deepseek-v4p1-flash-1214`, OpenRouter
+#: `deepseek/deepseek-v4.1-flash-1214`. A find-and-replace leaves a working primary
 #: and a dead failover, which breaks only once Fireworks is already down.
 FAILOVER_MODEL_MAP = {
+    "accounts/fireworks/models/deepseek-v4p1-flash-1214": "deepseek/deepseek-v4.1-flash-1214",
+    # Until 2027-01-19, for a caller that still names it.
     "accounts/fireworks/models/deepseek-v4p1-flash": "deepseek/deepseek-v4.1-flash",
     "accounts/fireworks/models/minimax-m3": "minimax/minimax-m3",
 }
