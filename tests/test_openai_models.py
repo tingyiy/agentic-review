@@ -181,8 +181,8 @@ def test_any_other_400_is_ours_and_is_not_paid_for_twice(wire):
 
 def test_the_default_model_has_a_failover_of_the_same_generation():
     """Each provider spells the id its own way and refuses the other's."""
-    default = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
-    assert llm.FAILOVER_MODEL_MAP[default] == "deepseek/deepseek-v4.1-flash-1214"
+    name = llm.DEFAULT_MODEL.removeprefix("accounts/fireworks/models/")
+    assert llm.FAILOVER_MODEL_MAP[llm.DEFAULT_MODEL] == "deepseek/" + name.replace("v4p1", "v4.1")
 
 
 def test_a_missing_key_names_the_key_this_model_needs(wire, monkeypatch):
