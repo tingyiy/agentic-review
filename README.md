@@ -176,7 +176,7 @@ default:
 | variable | default | what it does |
 |---|---|---|
 | `REVIEW_ORG` | from `GITHUB_REPOSITORY` | repository owner |
-| `REVIEW_MODEL` | `deepseek-v4p1-flash` | a Fireworks model id, or `openai/<model>` to run on OpenAI (needs `OPENAI_API_KEY`). Can also be set in `REVIEW_ENV_FILES` |
+| `REVIEW_MODEL` | `deepseek-v4p1-flash-1214` | a Fireworks model id, or `openai/<model>` to run on OpenAI (needs `OPENAI_API_KEY`). Can also be set in `REVIEW_ENV_FILES` |
 | `REVIEW_REASONING_EFFORT` | `medium` for `openai/…`, else `none` | how much the model reasons before each turn |
 | `REVIEW_TICKET_PATTERN` | `[A-Z][A-Z0-9]+-\d+` | empty disables the title check |
 | `REVIEW_JIRA_SITE` | *(unset)* | empty disables ticket context |
@@ -211,8 +211,8 @@ a log line. This repository reviews itself that way
 
 ## Reasoning is off, and that is measured
 
-`deepseek-v4p1-flash` (like the `-0731` generation it replaced, on which the numbers
-below were measured) is a reasoning model whose thinking shares the `max_tokens`
+`deepseek-v4p1-flash-1214` (like the `-0731` generation, on which the numbers below
+were measured) is a reasoning model whose thinking shares the `max_tokens`
 budget, so the budget is a **cliff, not a cap**. On a real 30k-char diff:
 
 ```
